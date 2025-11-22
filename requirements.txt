@@ -1,0 +1,5 @@
+python-dotenv==1.2.1
+rich==13.9.4
+openai-whisper==20250625
+ffmpeg-python==0.2.0
+yt-dlp==2025.11.12
