@@ -26,6 +26,45 @@ def format_timestamp(seconds):
     return f"{hrs:02}:{mins:02}:{secs:02},{millisec:03}"
 
 
+# Caption generation options (tweak these to control SRT chunking behavior)
+# - max_chars: maximum characters in a single caption line/block
+# - max_words: maximum words in a single caption block
+# - max_duration: maximum seconds per caption block
+# - min_duration: minimum seconds per caption block (to avoid extremely short timestamps)
+CAPTION_OPTIONS = {
+    "max_chars": 22,
+    "max_words": 4,
+    "max_duration": 1.8,
+    "min_duration": 0.5,
+}
+
+"""
+- preset
+education 
+CAPTION_OPTIONS = {
+    "max_chars": 32,
+    "max_words": 7,
+    "max_duration": 2.8,
+    "min_duration": 0.8,
+}
+
+
+conversational dialog
+CAPTION_OPTIONS = {
+    "max_chars": 30,
+    "max_words": 6,
+    "max_duration": 2.5,
+    "min_duration": 0.7,
+}
+
+
+"""
+
+# Toggle whether to split transcript segments into smaller caption chunks.
+# Set to `False` to write each Whisper segment as a single SRT entry.
+SPLIT_SEGMENTS = True
+
+
 def extract_audio(video_path, audio_path):
     # Create a temporary local path for the video file
     local_video_path = os.path.join("/tmp", os.path.basename(video_path))
@@ -105,14 +144,121 @@ def _transcribe_and_write_srt(audio_path, srt_output):
     print("🧠 Transcribing...")
     result = model.transcribe(audio_path)
 
+    def split_segment_to_chunks(segment_text, seg_start, seg_end, options):
+        """Split a transcript segment into caption chunks according to options.
+
+        Returns list of (text, chunk_start, chunk_end).
+        """
+        text = segment_text.strip()
+        if not text:
+            return []
+
+        duration = max(0.0, float(seg_end) - float(seg_start))
+        total_chars = len(text)
+        # Guard against zero-length segments
+        if total_chars == 0:
+            return [(text, seg_start, seg_end)]
+
+        words = text.split()
+        chunks = []
+        cur_words = []
+        cur_chars = 0
+        char_index = 0
+
+        # allowed chars per chunk based on max_duration: if segment duration is
+        # longer than options['max_duration'], the allowed characters for a
+        # chunk that respects max_duration is proportionally smaller.
+        max_chars = options.get("max_chars", CAPTION_OPTIONS["max_chars"])
+        max_words = options.get("max_words", CAPTION_OPTIONS["max_words"])
+        max_duration = options.get("max_duration", CAPTION_OPTIONS["max_duration"])
+
+        # If segment duration exceeds max_duration, compute a proportional
+        # char limit so that each chunk roughly maps to <= max_duration.
+        proportional_char_limit = None
+        if duration > 0 and max_duration > 0 and duration > max_duration:
+            proportional_char_limit = int(total_chars * (max_duration / duration))
+            # ensure at least a few chars
+            proportional_char_limit = max(10, proportional_char_limit)
+
+        def flush_chunk(start_char_index, chunk_chars, chunk_words_list):
+            # compute chunk start/end times proportionally to character positions
+            nonlocal char_index
+            if chunk_chars <= 0:
+                return
+            rel_start = start_char_index / total_chars
+            rel_end = (start_char_index + chunk_chars) / total_chars
+            chunk_start = seg_start + rel_start * duration
+            chunk_end = seg_start + rel_end * duration
+            chunks.append((" ".join(chunk_words_list), chunk_start, chunk_end))
+
+        start_char_index = 0
+        for w in words:
+            wchars = len(w) + 1  # account for a following space when estimating
+            # decide current limits
+            allowed_chars = max_chars
+            if proportional_char_limit is not None:
+                allowed_chars = min(allowed_chars, proportional_char_limit)
+
+            # If adding this word would exceed limits, flush current chunk
+            if cur_words and (cur_chars + wchars > allowed_chars or len(cur_words) + 1 > max_words):
+                flush_chunk(start_char_index, cur_chars, cur_words)
+                start_char_index += cur_chars
+                cur_words = []
+                cur_chars = 0
+
+            cur_words.append(w)
+            cur_chars += wchars
+
+        # flush remaining
+        if cur_words:
+            flush_chunk(start_char_index, cur_chars, cur_words)
+
+        # enforce min_duration by merging too-short chunks with neighbor
+        final_chunks = []
+        for chunk in chunks:
+            if not final_chunks:
+                final_chunks.append(chunk)
+                continue
+            prev_text, prev_start, prev_end = final_chunks[-1]
+            cur_text, cur_start, cur_end = chunk
+            cur_dur = cur_end - cur_start
+            if cur_dur < options.get("min_duration", CAPTION_OPTIONS["min_duration"]):
+                # merge with previous
+                merged_text = prev_text + " " + cur_text
+                merged_start = prev_start
+                merged_end = cur_end
+                final_chunks[-1] = (merged_text, merged_start, merged_end)
+            else:
+                final_chunks.append(chunk)
+
+        return final_chunks
+
     print("✍ Writing SRT...")
     with open(srt_output, "w", encoding="utf-8") as f:
-        for i, segment in enumerate(result["segments"], start=1):
-            start = format_timestamp(segment["start"])
-            end = format_timestamp(segment["end"])
-            text = segment["text"].strip()
+        counter = 1
+        if SPLIT_SEGMENTS:
+            for segment in result["segments"]:
+                seg_start = float(segment["start"])
+                seg_end = float(segment["end"])
+                seg_text = segment["text"].strip()
 
-            f.write(f"{i}\n{start} --> {end}\n{text}\n\n")
+                # split into chunks based on CAPTION_OPTIONS
+                chunks = split_segment_to_chunks(seg_text, seg_start, seg_end, CAPTION_OPTIONS)
+                for text, cstart, cend in chunks:
+                    start = format_timestamp(cstart)
+                    end = format_timestamp(cend)
+                    f.write(f"{counter}\n{start} --> {end}\n{text}\n\n")
+                    counter += 1
+        else:
+            # Write each Whisper segment as a single SRT entry without splitting
+            for segment in result["segments"]:
+                seg_start = float(segment["start"])
+                seg_end = float(segment["end"])
+                seg_text = segment["text"].strip()
+                start = format_timestamp(seg_start)
+                end = format_timestamp(seg_end)
+                f.write(f"{counter}\n{start} --> {end}\n{seg_text}\n\n")
+                counter += 1
 
     print("✅ SRT created!")
     print(f"📍 Saved at: {srt_output}")
