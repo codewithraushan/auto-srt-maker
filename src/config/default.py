@@ -1,0 +1,3 @@
+SPLIT_SEGMENTS = True
+
+__all__ = ["SPLIT_SEGMENTS"]
