@@ -1,2 +1,10 @@
+venv/
+.DS_Store
+*.srt
+__pycache__/
+.pytest_cache/
+dist/
+build/
+*.pyc
 __pycache__
 src/__pycache__/
