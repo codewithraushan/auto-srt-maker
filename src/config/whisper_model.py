@@ -1,5 +1,6 @@
 from enum import Enum
 
+
 class WhisperModel(str, Enum):
     TINY = "tiny"
     BASE = "base"
